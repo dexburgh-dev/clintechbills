@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Shield,
   ShieldCheck,
   UserCheck,
   Users,
@@ -77,6 +78,8 @@ interface OfficeCaseRecord {
   provider?: ProviderProfile | ProviderProfile[] | null;
 }
 
+type OfficeRole = 'office' | 'staff' | 'admin';
+
 const PROVIDER_BADGE_STYLES = [
   'bg-cyan-500/15 text-cyan-300 border-cyan-400/40',
   'bg-indigo-500/15 text-indigo-300 border-indigo-400/40',
@@ -115,6 +118,7 @@ export default function BillingOfficeQueuePage() {
   const [authLoading, setAuthLoading] = useState(true);
   const [userId, setUserId] = useState<string | null>(null);
   const [userEmail, setUserEmail] = useState<string>('');
+  const [userRole, setUserRole] = useState<OfficeRole | null>(null);
   const [clerkName, setClerkName] = useState<string>('Billing Clerk');
   const [bureauLicense, setBureauLicense] = useState<BureauLicenseRecord | null>(null);
 
@@ -149,8 +153,11 @@ export default function BillingOfficeQueuePage() {
   }, []);
 
   const fetchBureauCases = useCallback(
-    async (bureauId: string | null) => {
-      if (!bureauId) {
+    async (bureauId: string | null, roleOverride?: OfficeRole | null) => {
+      const effectiveRole = roleOverride ?? userRole;
+      const isAdmin = effectiveRole === 'admin';
+
+      if (!bureauId && !isAdmin) {
         setCases([]);
         setCasesLoading(false);
         return;
@@ -159,38 +166,96 @@ export default function BillingOfficeQueuePage() {
       setCasesLoading(true);
       setCasesError(null);
 
-      const { data, error } = await supabase
+      const baseSelect = `
+        id, case_ref, client_id, bureau_license_id,
+        patient_first_name, patient_surname,
+        medical_aid_name, medical_aid_number, dependent_code, patient_cellphone,
+        sticker_storage_path, service_date, facility_name, referring_surgeon,
+        start_time, end_time, duration_minutes, calculated_time_units,
+        primary_icd10, primary_icd10_desc, secondary_icd10, tariffs,
+        clinical_notes, status, office_query_note, billed_invoice_ref, created_at
+      `;
+
+      let query = supabase
         .from('cases')
         .select(
           `
-          id, case_ref, client_id, bureau_license_id,
-          patient_first_name, patient_surname,
-          medical_aid_name, medical_aid_number, dependent_code, patient_cellphone,
-          sticker_storage_path, service_date, facility_name, referring_surgeon,
-          start_time, end_time, duration_minutes, calculated_time_units,
-          primary_icd10, primary_icd10_desc, secondary_icd10, tariffs,
-          clinical_notes, status, office_query_note, billed_invoice_ref, created_at,
+          ${baseSelect},
           provider:profiles!cases_client_id_profiles_fkey (
             id, full_name, practice_name, practice_number, email
           )
         `
         )
-        .eq('bureau_license_id', bureauId)
         .order('created_at', { ascending: false })
         .limit(250);
 
-      if (error) {
-        setCasesError(error.message);
-      } else {
+      // Office/staff see their linked bureau's cases; admins see all platform cases
+      if (!isAdmin && bureauId) {
+        query = query.eq('bureau_license_id', bureauId);
+      }
+
+      const { data, error } = await query;
+
+      if (!error) {
         const typed = (data as unknown as OfficeCaseRecord[]) || [];
         setCases(typed);
         setActiveCase((prev) =>
           prev ? typed.find((item) => item.id === prev.id) ?? null : null
         );
+        setCasesLoading(false);
+        return;
       }
+
+      // Fallback if PostgREST FK constraint hint differs in schema
+      let fallbackQuery = supabase
+        .from('cases')
+        .select(baseSelect)
+        .order('created_at', { ascending: false })
+        .limit(250);
+
+      if (!isAdmin && bureauId) {
+        fallbackQuery = fallbackQuery.eq('bureau_license_id', bureauId);
+      }
+
+      const fallbackRes = await fallbackQuery;
+
+      if (fallbackRes.error) {
+        setCasesError(fallbackRes.error.message);
+        setCasesLoading(false);
+        return;
+      }
+
+      const rawRows = (fallbackRes.data as unknown as OfficeCaseRecord[]) || [];
+      const clientIds = Array.from(
+        new Set(rawRows.map((r) => r.client_id).filter(Boolean))
+      );
+
+      const profileMap = new Map<string, ProviderProfile>();
+      if (clientIds.length > 0) {
+        const { data: profilesData } = await supabase
+          .from('profiles')
+          .select('id, full_name, practice_name, practice_number, email')
+          .in('id', clientIds);
+
+        if (profilesData) {
+          for (const p of profilesData as ProviderProfile[]) {
+            profileMap.set(p.id, p);
+          }
+        }
+      }
+
+      const hydrated = rawRows.map((row) => ({
+        ...row,
+        provider: profileMap.get(row.client_id) ?? null,
+      }));
+
+      setCases(hydrated);
+      setActiveCase((prev) =>
+        prev ? hydrated.find((item) => item.id === prev.id) ?? null : null
+      );
       setCasesLoading(false);
     },
-    [supabase]
+    [supabase, userRole]
   );
 
   useEffect(() => {
@@ -221,11 +286,20 @@ export default function BillingOfficeQueuePage() {
 
         if (!active) return;
 
-        if (profile && profile.role !== 'office' && profile.role !== 'admin') {
+        const jwtRole = (user.app_metadata?.role as string | undefined) ?? null;
+        const resolvedRole = (profile?.role || jwtRole || 'client') as string;
+
+        if (
+          resolvedRole !== 'office' &&
+          resolvedRole !== 'staff' &&
+          resolvedRole !== 'admin'
+        ) {
           router.replace('/capture');
           return;
         }
 
+        const typedRole = resolvedRole as OfficeRole;
+        setUserRole(typedRole);
         setClerkName(profile?.full_name || user.email?.split('@')[0] || 'Billing Clerk');
 
         if (profile?.bureau_license_id) {
@@ -241,11 +315,16 @@ export default function BillingOfficeQueuePage() {
 
           if (licData) {
             setBureauLicense(licData as BureauLicenseRecord);
-            await fetchBureauCases(licData.id);
+            await fetchBureauCases(licData.id, typedRole);
+          } else if (typedRole === 'admin') {
+            await fetchBureauCases(null, typedRole);
           } else {
             setLicenseModalOpen(true);
             setCasesLoading(false);
           }
+        } else if (typedRole === 'admin') {
+          // Admins can inspect all registered clients' cases without requiring a bureau key first
+          await fetchBureauCases(null, typedRole);
         } else {
           setLicenseModalOpen(true);
           setCasesLoading(false);
@@ -262,28 +341,39 @@ export default function BillingOfficeQueuePage() {
   }, [fetchBureauCases, router, supabase]);
 
   useEffect(() => {
-    if (!bureauLicense?.id) return;
+    if (authLoading || !userRole) return;
+    if (userRole !== 'admin' && !bureauLicense?.id) return;
+
+    const channelName =
+      userRole === 'admin'
+        ? 'admin-global-queue'
+        : `bureau-queue-${bureauLicense!.id}`;
+
+    const filterConfig =
+      userRole === 'admin' || !bureauLicense?.id
+        ? {
+            event: '*' as const,
+            schema: 'public',
+            table: 'cases',
+          }
+        : {
+            event: '*' as const,
+            schema: 'public',
+            table: 'cases',
+            filter: `bureau_license_id=eq.${bureauLicense.id}`,
+          };
 
     const channel = supabase
-      .channel(`bureau-queue-${bureauLicense.id}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'cases',
-          filter: `bureau_license_id=eq.${bureauLicense.id}`,
-        },
-        () => {
-          fetchBureauCases(bureauLicense.id);
-        }
-      )
+      .channel(channelName)
+      .on('postgres_changes', filterConfig, () => {
+        fetchBureauCases(bureauLicense?.id ?? null, userRole);
+      })
       .subscribe();
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [bureauLicense?.id, fetchBureauCases, supabase]);
+  }, [authLoading, bureauLicense?.id, fetchBureauCases, supabase, userRole]);
 
   useEffect(() => {
     let active = true;
@@ -295,12 +385,27 @@ export default function BillingOfficeQueuePage() {
       }
 
       setStickerLoading(true);
-      const { data, error } = await supabase.storage
+
+      const primary = await supabase.storage
         .from('stickers')
         .createSignedUrl(activeCase.sticker_storage_path, 3600);
 
       if (!active) return;
-      setStickerSignedUrl(!error && data?.signedUrl ? data.signedUrl : null);
+
+      if (!primary.error && primary.data?.signedUrl) {
+        setStickerSignedUrl(primary.data.signedUrl);
+        setStickerLoading(false);
+        return;
+      }
+
+      const fallback = await supabase.storage
+        .from('case-documents')
+        .createSignedUrl(activeCase.sticker_storage_path, 3600);
+
+      if (!active) return;
+      setStickerSignedUrl(
+        !fallback.error && fallback.data?.signedUrl ? fallback.data.signedUrl : null
+      );
       setStickerLoading(false);
     }
 
@@ -385,7 +490,7 @@ export default function BillingOfficeQueuePage() {
       type: 'ok',
       msg: `Connected to ${typedLic.practice_name} (${typedLic.plan_tier}).`,
     });
-    await fetchBureauCases(typedLic.id);
+    await fetchBureauCases(typedLic.id, userRole);
     setTimeout(() => {
       setLicenseModalOpen(false);
       setLicenseFeedback(null);
@@ -523,7 +628,7 @@ export default function BillingOfficeQueuePage() {
         details: { query_note: queryInput.trim() },
       });
       showToast(`Query sent to ClinTech for ${activeCase.case_ref}`);
-      await fetchBureauCases(bureauLicense?.id ?? null);
+      await fetchBureauCases(bureauLicense?.id ?? null, userRole);
     } else {
       alert(error.message);
     }
@@ -557,7 +662,7 @@ export default function BillingOfficeQueuePage() {
         details: { pms_account_ref: cleanRef },
       });
       showToast(`Case ${activeCase.case_ref} marked BILLED (${cleanRef})`);
-      await fetchBureauCases(bureauLicense?.id ?? null);
+      await fetchBureauCases(bureauLicense?.id ?? null, userRole);
     } else {
       alert(error.message);
     }
@@ -652,7 +757,7 @@ export default function BillingOfficeQueuePage() {
   }
 
   function handleModalBackOrClose() {
-    if (!bureauLicense) {
+    if (!bureauLicense && userRole !== 'admin') {
       handleSignOut();
     } else {
       setLicenseModalOpen(false);
@@ -669,6 +774,8 @@ export default function BillingOfficeQueuePage() {
       </div>
     );
   }
+
+  const isAdmin = userRole === 'admin';
 
   return (
     <div className="min-h-screen bg-[#08080B] text-[#F3F6FA] pb-16">
@@ -691,10 +798,17 @@ export default function BillingOfficeQueuePage() {
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-[family-name:var(--font-montserrat)] text-sm sm:text-base font-extrabold tracking-wide text-white">
-                  {bureauLicense?.practice_name || 'UNLINKED MEDICAL BUREAU'}
+                  {bureauLicense?.practice_name ||
+                    (isAdmin
+                      ? 'MEDIBURGH MASTER DESK (ALL CLIENTS)'
+                      : 'UNLINKED MEDICAL BUREAU')}
                 </span>
                 <span className="hidden sm:inline-flex items-center rounded border border-[#00D2C6]/35 bg-[#00D2C6]/10 px-2 py-0.5 font-mono text-[10px] font-bold text-[#00D2C6]">
-                  {bureauLicense ? bureauLicense.plan_tier : 'NO BUREAU KEY'}
+                  {isAdmin
+                    ? 'ADMIN GLOBAL VIEW'
+                    : bureauLicense
+                    ? bureauLicense.plan_tier
+                    : 'NO BUREAU KEY'}
                 </span>
               </div>
               <p className="text-[11px] text-[#8B98AB]">
@@ -704,6 +818,17 @@ export default function BillingOfficeQueuePage() {
           </div>
 
           <div className="flex items-center gap-2.5">
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => router.push('/admin/licenses')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/40 bg-indigo-500/15 px-3 py-2 text-xs font-bold text-indigo-200 hover:bg-indigo-500/25 transition"
+              >
+                <Shield className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Licences</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setLicenseModalOpen(true)}
@@ -737,7 +862,7 @@ export default function BillingOfficeQueuePage() {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 sm:px-6 pt-6 space-y-6">
-        {!bureauLicense && (
+        {!bureauLicense && !isAdmin && (
           <div className="rounded-2xl border border-amber-400/50 bg-amber-500/15 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
               <Building2 className="h-5 w-5 text-amber-300 shrink-0 mt-0.5" />
@@ -769,7 +894,7 @@ export default function BillingOfficeQueuePage() {
             </div>
             <button
               type="button"
-              onClick={() => fetchBureauCases(bureauLicense?.id ?? null)}
+              onClick={() => fetchBureauCases(bureauLicense?.id ?? null, userRole)}
               className="inline-flex items-center gap-1.5 text-xs text-[#8B98AB] hover:text-white"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -914,6 +1039,11 @@ export default function BillingOfficeQueuePage() {
                           {prov?.full_name || 'ClinTech'}
                           {prov?.practice_number ? ` · ${prov.practice_number}` : ''}
                         </span>
+                        {!c.bureau_license_id && (
+                          <span className="rounded border border-slate-600/50 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                            STARTER / UNLINKED
+                          </span>
+                        )}
                       </div>
 
                       <span
@@ -1325,7 +1455,9 @@ export default function BillingOfficeQueuePage() {
               >
                 <LogOut className="h-3.5 w-3.5" />
                 <span>
-                  {bureauLicense ? '← Back to Queue' : '← Back / Switch Account'}
+                  {bureauLicense || isAdmin
+                    ? '← Back to Queue'
+                    : '← Back / Switch Account'}
                 </span>
               </button>
 
