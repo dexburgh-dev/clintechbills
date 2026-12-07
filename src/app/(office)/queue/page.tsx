@@ -189,7 +189,6 @@ export default function BillingOfficeQueuePage() {
         .order('created_at', { ascending: false })
         .limit(250);
 
-      // Office/staff see their linked bureau's cases; admins see all platform cases
       if (!isAdmin && bureauId) {
         query = query.eq('bureau_license_id', bureauId);
       }
@@ -206,7 +205,6 @@ export default function BillingOfficeQueuePage() {
         return;
       }
 
-      // Fallback if PostgREST FK constraint hint differs in schema
       let fallbackQuery = supabase
         .from('cases')
         .select(baseSelect)
@@ -323,7 +321,6 @@ export default function BillingOfficeQueuePage() {
             setCasesLoading(false);
           }
         } else if (typedRole === 'admin') {
-          // Admins can inspect all registered clients' cases without requiring a bureau key first
           await fetchBureauCases(null, typedRole);
         } else {
           setLicenseModalOpen(true);
@@ -428,61 +425,24 @@ export default function BillingOfficeQueuePage() {
     setActivatingKey(true);
     setLicenseFeedback(null);
 
-    const { data: lic, error } = await supabase
-      .from('practice_licenses')
-      .select(
-        'id, practice_name, contact_email, license_key, plan_tier, status, max_practitioners, expires_at'
-      )
-      .eq('license_key', cleaned)
-      .maybeSingle();
+    const { data: lic, error } = await supabase.rpc(
+      'upgrade_to_office_with_bureau_key',
+      { p_license_key: cleaned }
+    );
+
+    setActivatingKey(false);
 
     if (error || !lic) {
-      setActivatingKey(false);
       setLicenseFeedback({
         type: 'err',
-        msg: 'Medical Bureau licence key not found. Verify the MB-CTB key or subscribe below.',
+        msg:
+          error?.message ||
+          'Medical Bureau licence key not found. Verify the MB-CTB key or subscribe below.',
       });
       return;
     }
 
     const typedLic = lic as BureauLicenseRecord;
-
-    if (typedLic.status === 'suspended') {
-      setActivatingKey(false);
-      setLicenseFeedback({
-        type: 'err',
-        msg: 'This Medical Bureau licence is suspended. Contact support@mediburgh.co.za.',
-      });
-      return;
-    }
-
-    const allowedOfficeTiers = [
-      'BUREAU_STARTER',
-      'BUREAU_SCALE',
-      'BUREAU_PAID',
-      'FREE_COMP',
-      'GROUP_PAID',
-    ];
-    if (!allowedOfficeTiers.includes(typedLic.plan_tier)) {
-      setActivatingKey(false);
-      setLicenseFeedback({
-        type: 'err',
-        msg: 'This is a single-practitioner key. Enter a Medical Bureau Office key to unlock /queue.',
-      });
-      return;
-    }
-
-    const { error: profileErr } = await supabase
-      .from('profiles')
-      .update({ bureau_license_id: typedLic.id })
-      .eq('id', userId);
-
-    setActivatingKey(false);
-
-    if (profileErr) {
-      setLicenseFeedback({ type: 'err', msg: profileErr.message });
-      return;
-    }
 
     setBureauLicense(typedLic);
     setBureauKeyInput('');

@@ -79,7 +79,7 @@ export async function runStickerOcr(
 ): Promise<{ compressedFile: File; ocr: StickerOcrPayload }> {
   const { compressedFile, base64DataUrl } = await compressStickerImage(file);
 
-  const res = await fetch('/api/ocr-sticker', {
+  const res = await fetch('/api/ocr/sticker', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

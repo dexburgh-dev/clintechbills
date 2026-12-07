@@ -8,6 +8,7 @@ import {
   Building2,
   Eye,
   EyeOff,
+  KeyRound,
   Loader2,
   Lock,
   Mail,
@@ -28,6 +29,7 @@ export default function CleanLoginPortalPage() {
   const [fullName, setFullName] = useState('');
   const [practiceName, setPracticeName] = useState('');
   const [practiceNumber, setPracticeNumber] = useState('');
+  const [bureauKey, setBureauKey] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -58,7 +60,11 @@ export default function CleanLoginPortalPage() {
 
         if (!active) return;
 
-        if (profile?.role === 'office' || profile?.role === 'admin') {
+        if (
+          profile?.role === 'office' ||
+          profile?.role === 'staff' ||
+          profile?.role === 'admin'
+        ) {
           router.replace('/queue');
         } else {
           router.replace('/capture');
@@ -98,7 +104,11 @@ export default function CleanLoginPortalPage() {
             .eq('id', data.user.id)
             .maybeSingle();
 
-          if (profile?.role === 'office' || profile?.role === 'admin') {
+          if (
+            profile?.role === 'office' ||
+            profile?.role === 'staff' ||
+            profile?.role === 'admin'
+          ) {
             router.replace('/queue');
           } else {
             router.replace('/capture');
@@ -107,7 +117,12 @@ export default function CleanLoginPortalPage() {
         return;
       }
 
-      // Sign Up flow — marks fresh signup so subtle floating subscription prompt appears once inside workspace
+      if (accountRole === 'office' && !bureauKey.trim()) {
+        throw new Error(
+          'Enter your Medical Bureau licence key (MB-CTB-XXXX-XXXX) to create a Medical Bureau desk account.'
+        );
+      }
+
       const cleanFullName = fullName.trim() || cleanEmail.split('@')[0];
       const cleanPractice =
         practiceName.trim() ||
@@ -123,7 +138,6 @@ export default function CleanLoginPortalPage() {
             full_name: cleanFullName,
             practice_name: cleanPractice,
             practice_number: practiceNumber.trim() || null,
-            role: accountRole,
           },
         },
       });
@@ -135,16 +149,31 @@ export default function CleanLoginPortalPage() {
       }
 
       if (signUpData.user && signUpData.session) {
+        // Insert initial profile strictly as 'client' (enforced by Migration 004 RLS)
         await supabase.from('profiles').upsert({
           id: signUpData.user.id,
           email: cleanEmail,
           full_name: cleanFullName,
           practice_name: cleanPractice,
           practice_number: practiceNumber.trim() || null,
-          role: accountRole,
+          role: 'client',
         });
 
-        router.replace(accountRole === 'office' ? '/queue' : '/capture');
+        if (accountRole === 'office') {
+          const { error: rpcError } = await supabase.rpc(
+            'upgrade_to_office_with_bureau_key',
+            { p_license_key: bureauKey.trim().toUpperCase() }
+          );
+
+          if (rpcError) {
+            throw new Error(rpcError.message);
+          }
+
+          router.replace('/queue');
+          return;
+        }
+
+        router.replace('/capture');
       } else {
         setInfoMsg(
           'Account created. Check your inbox to confirm your email, then sign in below.'
@@ -153,7 +182,9 @@ export default function CleanLoginPortalPage() {
       }
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Authentication failed. Please try again.'
+        err instanceof Error
+          ? err.message
+          : 'Authentication failed. Please try again.'
       );
     } finally {
       setSubmitting(false);
@@ -311,7 +342,7 @@ export default function CleanLoginPortalPage() {
                     />
                   </div>
 
-                  {accountRole === 'client' && (
+                  {accountRole === 'client' ? (
                     <div>
                       <label className="block font-mono text-[10px] uppercase tracking-wider text-[#8B98AB] mb-1">
                         Practice No (075)
@@ -323,6 +354,25 @@ export default function CleanLoginPortalPage() {
                         placeholder="e.g. 0751234"
                         className="w-full h-11 px-3.5 rounded-xl bg-[#090B0E] border border-[#232B38] focus:border-[#00D2C6] focus:outline-none font-mono text-sm text-white placeholder-[#4E5B6E]"
                       />
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block font-mono text-[10px] uppercase tracking-wider text-[#8B98AB] mb-1">
+                        Bureau Key *
+                      </label>
+                      <div className="relative">
+                        <KeyRound className="h-3.5 w-3.5 text-[#00D2C6] absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          required
+                          value={bureauKey}
+                          onChange={(e) =>
+                            setBureauKey(e.target.value.toUpperCase())
+                          }
+                          placeholder="MB-CTB-XXXX-XXXX"
+                          className="w-full h-11 pl-8 pr-2.5 rounded-xl bg-[#090B0E] border border-[#232B38] focus:border-[#00D2C6] focus:outline-none font-mono text-xs uppercase text-white placeholder-[#4E5B6E]"
+                        />
+                      </div>
                     </div>
                   )}
                 </div>
@@ -357,7 +407,9 @@ export default function CleanLoginPortalPage() {
                   type={showPassword ? 'text' : 'password'}
                   required
                   minLength={6}
-                  autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
+                  autoComplete={
+                    mode === 'signin' ? 'current-password' : 'new-password'
+                  }
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
@@ -386,11 +438,15 @@ export default function CleanLoginPortalPage() {
               {submitting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>{mode === 'signin' ? 'Signing In...' : 'Creating Account...'}</span>
+                  <span>
+                    {mode === 'signin' ? 'Signing In...' : 'Creating Account...'}
+                  </span>
                 </>
               ) : (
                 <>
-                  <span>{mode === 'signin' ? 'Enter Workspace' : 'Create Account'}</span>
+                  <span>
+                    {mode === 'signin' ? 'Enter Workspace' : 'Create Account'}
+                  </span>
                   <ArrowRight className="h-4 w-4" />
                 </>
               )}

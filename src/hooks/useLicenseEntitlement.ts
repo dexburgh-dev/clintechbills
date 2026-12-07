@@ -48,12 +48,13 @@ export function useLicenseEntitlement(): LicenseEntitlementState {
             .select('bureau_license_id')
             .eq('id', user.id)
             .maybeSingle();
-          profileBureauId = (profileData?.bureau_license_id as string | null) ?? null;
+          profileBureauId =
+            (profileData?.bureau_license_id as string | null) ?? null;
         }
 
         let normalized = keyToLoad.trim().toUpperCase() || DEFAULT_STARTER_KEY;
 
-        // Cross-device sync: if localStorage is on default starter but profile already has a linked Bureau/Practice key, hydrate it
+        // Cross-device sync: hydrate linked bureau/practice licence from profile
         if (normalized === DEFAULT_STARTER_KEY && profileBureauId) {
           const { data: linkedLic } = await supabase
             .from('practice_licenses')
@@ -69,45 +70,48 @@ export function useLicenseEntitlement(): LicenseEntitlementState {
           }
         }
 
-        const { data: licData, error: licError } = await supabase
-          .from('practice_licenses')
-          .select('*')
-          .eq('license_key', normalized)
-          .maybeSingle();
+        let resolvedLicense: PracticeLicense | null = null;
 
-        let resolvedLicense: PracticeLicense | null = licData as PracticeLicense | null;
-
-        if ((licError || !resolvedLicense) && normalized !== DEFAULT_STARTER_KEY) {
+        if (normalized === DEFAULT_STARTER_KEY) {
           const { data: starterData } = await supabase
             .from('practice_licenses')
             .select('*')
             .eq('license_key', DEFAULT_STARTER_KEY)
             .maybeSingle();
           resolvedLicense = starterData as PracticeLicense | null;
-          if (typeof window !== 'undefined') {
-            localStorage.setItem(STORAGE_KEY, DEFAULT_STARTER_KEY);
-          }
           setActiveKey(DEFAULT_STARTER_KEY);
         } else {
-          setActiveKey(normalized);
+          // Validate and link via SECURITY DEFINER RPC (practice_licenses table blocks global key reads)
+          const { data: rpcLic, error: rpcError } = await supabase.rpc(
+            'activate_license_by_key',
+            { p_license_key: normalized }
+          );
+
+          if (!rpcError && rpcLic) {
+            resolvedLicense = rpcLic as PracticeLicense;
+            setActiveKey(resolvedLicense.license_key);
+          } else {
+            const { data: starterData } = await supabase
+              .from('practice_licenses')
+              .select('*')
+              .eq('license_key', DEFAULT_STARTER_KEY)
+              .maybeSingle();
+            resolvedLicense = starterData as PracticeLicense | null;
+            if (typeof window !== 'undefined') {
+              localStorage.setItem(STORAGE_KEY, DEFAULT_STARTER_KEY);
+            }
+            setActiveKey(DEFAULT_STARTER_KEY);
+          }
         }
 
         setLicense(resolvedLicense);
 
-        // Determine active bureau_license_id for Medical Bureau queue routing
         const resolvedBureauId =
           resolvedLicense && resolvedLicense.license_key !== DEFAULT_STARTER_KEY
             ? resolvedLicense.id
             : profileBureauId;
 
         setBureauLicenseId(resolvedBureauId ?? null);
-
-        if (user && resolvedBureauId && resolvedBureauId !== profileBureauId) {
-          await supabase
-            .from('profiles')
-            .update({ bureau_license_id: resolvedBureauId })
-            .eq('id', user.id);
-        }
 
         // Count current calendar month cases
         const now = new Date();
@@ -167,44 +171,20 @@ export function useLicenseEntitlement(): LicenseEntitlementState {
         return { ok: false, error: 'Please enter a valid MB-CTB licence key.' };
       }
 
-      const { data, error } = await supabase
-        .from('practice_licenses')
-        .select('*')
-        .eq('license_key', cleaned)
-        .maybeSingle();
+      const { data, error } = await supabase.rpc('activate_license_by_key', {
+        p_license_key: cleaned,
+      });
 
       if (error || !data) {
         return {
           ok: false,
-          error: 'Licence key not found. Check spelling or contact MediBurgh.',
+          error:
+            error?.message ||
+            'Licence key not found. Check spelling or contact MediBurgh.',
         };
       }
 
       const found = data as PracticeLicense;
-      if (found.status === 'suspended') {
-        return {
-          ok: false,
-          error: 'This licence has been suspended. Contact MediBurgh support.',
-        };
-      }
-
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-
-      if (user && found.license_key !== DEFAULT_STARTER_KEY) {
-        await supabase
-          .from('profiles')
-          .update({ bureau_license_id: found.id })
-          .eq('id', user.id);
-
-        // Route any previously unlinked open cases from this ClinTech straight to their newly linked Medical Bureau
-        await supabase
-          .from('cases')
-          .update({ bureau_license_id: found.id })
-          .eq('client_id', user.id)
-          .is('bureau_license_id', null);
-      }
 
       if (typeof window !== 'undefined') {
         localStorage.setItem(STORAGE_KEY, found.license_key);

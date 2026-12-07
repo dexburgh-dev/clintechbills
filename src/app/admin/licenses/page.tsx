@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import Link from 'next/link';
 import {
   Shield,
   Plus,
@@ -13,6 +14,7 @@ import {
   KeyRound,
   Lock,
   MessageSquareShare,
+  AlertTriangle,
 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import {
@@ -29,12 +31,16 @@ const ADMIN_AUTH_STORAGE = 'mediburgh_ctb_admin_unlocked';
 export default function AdminLicensesPage() {
   const supabase = useMemo(() => createClient(), []);
 
+  const [checkingAuth, setCheckingAuth] = useState(true);
   const [unlocked, setUnlocked] = useState(false);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const [isSupabaseAdmin, setIsSupabaseAdmin] = useState(false);
   const [passInput, setPassInput] = useState('');
   const [authError, setAuthError] = useState('');
 
   const [licenses, setLicenses] = useState<PracticeLicense[]>([]);
   const [loading, setLoading] = useState(true);
+  const [rlsError, setRlsError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedWaId, setCopiedWaId] = useState<string | null>(null);
@@ -50,22 +56,65 @@ export default function AdminLicensesPage() {
   const [notes, setNotes] = useState('');
 
   useEffect(() => {
-    if (
-      typeof window !== 'undefined' &&
-      sessionStorage.getItem(ADMIN_AUTH_STORAGE) === '1'
-    ) {
-      setUnlocked(true);
+    let active = true;
+
+    async function verifyAdminSession() {
+      try {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+
+        if (!active) return;
+
+        if (user) {
+          setAdminEmail(user.email ?? null);
+          const { data: profile } = await supabase
+            .from('profiles')
+            .select('role')
+            .eq('id', user.id)
+            .maybeSingle();
+
+          if (!active) return;
+
+          if (profile?.role === 'admin') {
+            setIsSupabaseAdmin(true);
+            setUnlocked(true);
+            if (typeof window !== 'undefined') {
+              sessionStorage.setItem(ADMIN_AUTH_STORAGE, '1');
+            }
+            setCheckingAuth(false);
+            return;
+          }
+        }
+
+        if (
+          typeof window !== 'undefined' &&
+          sessionStorage.getItem(ADMIN_AUTH_STORAGE) === '1'
+        ) {
+          setUnlocked(true);
+        }
+      } finally {
+        if (active) setCheckingAuth(false);
+      }
     }
-  }, []);
+
+    verifyAdminSession();
+    return () => {
+      active = false;
+    };
+  }, [supabase]);
 
   const fetchLicenses = useCallback(async () => {
     setLoading(true);
+    setRlsError(null);
     const { data, error } = await supabase
       .from('practice_licenses')
       .select('*')
       .order('created_at', { ascending: false });
 
-    if (!error && data) {
+    if (error) {
+      setRlsError(error.message);
+    } else if (data) {
       setLicenses(data as PracticeLicense[]);
     }
     setLoading(false);
@@ -128,7 +177,7 @@ export default function AdminLicensesPage() {
       monthly_case_limit: parsedLimit,
       max_practitioners: Math.max(1, maxPractitioners),
       expires_at: expiresAt,
-      issued_by: 'Xander Burke (MediBurgh)',
+      issued_by: adminEmail || 'Xander Burke (MediBurgh)',
       notes: notes.trim() || null,
     };
 
@@ -136,7 +185,9 @@ export default function AdminLicensesPage() {
     setCreating(false);
 
     if (error) {
-      alert(`Error creating licence: ${error.message}`);
+      alert(
+        `Error creating licence: ${error.message}\n\nNote: You must be signed in to Supabase with role = 'admin' (e.g. xburke31@gmail.com).`
+      );
       return;
     }
 
@@ -149,10 +200,14 @@ export default function AdminLicensesPage() {
 
   async function toggleSuspend(lic: PracticeLicense) {
     const nextStatus = lic.status === 'suspended' ? 'active' : 'suspended';
-    await supabase
+    const { error } = await supabase
       .from('practice_licenses')
       .update({ status: nextStatus })
       .eq('id', lic.id);
+    if (error) {
+      alert(`Error updating licence status: ${error.message}`);
+      return;
+    }
     await fetchLicenses();
   }
 
@@ -165,10 +220,14 @@ export default function AdminLicensesPage() {
       baseTime + 30 * 24 * 60 * 60 * 1000
     ).toISOString();
 
-    await supabase
+    const { error } = await supabase
       .from('practice_licenses')
       .update({ expires_at: newExpiry, status: 'active' })
       .eq('id', lic.id);
+    if (error) {
+      alert(`Error extending licence expiry: ${error.message}`);
+      return;
+    }
     await fetchLicenses();
   }
 
@@ -188,21 +247,46 @@ export default function AdminLicensesPage() {
       ? `Valid until: ${new Date(lic.expires_at).toLocaleDateString('en-ZA')}`
       : 'Validity: Active / No expiry';
 
-    const msg = [
-      `*ClinTechBills — MediBurgh Licence Issued*`,
-      `Practice: *${lic.practice_name}*`,
-      `Plan: *${preset.label}* (${preset.priceLabel})`,
-      `Licence Key: \`${lic.license_key}\``,
-      expiryLine,
-      ``,
-      `1. Open ${origin}/capture on your phone`,
-      `2. Tap *Add to Home Screen* to install the app`,
-      `3. Tap *Activate Key* at the top and paste your key above.`,
-    ].join('\n');
+    const isBureauTier =
+      lic.plan_tier === 'BUREAU_STARTER' ||
+      lic.plan_tier === 'BUREAU_SCALE' ||
+      lic.plan_tier === 'BUREAU_PAID';
+
+    const msg = isBureauTier
+      ? [
+          `*ClinTechBills — MediBurgh Medical Bureau Licence*`,
+          `Bureau: *${lic.practice_name}*`,
+          `Plan: *${preset.label}* (${preset.priceLabel})`,
+          `Bureau Key: \`${lic.license_key}\``,
+          expiryLine,
+          ``,
+          `1. Open ${origin} and select *Create Account → Medical Bureau*`,
+          `2. Paste your Bureau Key above to unlock */queue*`,
+          `3. Share your Bureau Key with your Discipline 075 practitioners to link their cases to your desk.`,
+        ].join('\n')
+      : [
+          `*ClinTechBills — MediBurgh Licence Issued*`,
+          `Practice: *${lic.practice_name}*`,
+          `Plan: *${preset.label}* (${preset.priceLabel})`,
+          `Licence Key: \`${lic.license_key}\``,
+          expiryLine,
+          ``,
+          `1. Open ${origin}/capture on your phone`,
+          `2. Tap *Add to Home Screen* to install the app`,
+          `3. Tap *Upgrade / Key* at the bottom-right and paste your key above.`,
+        ].join('\n');
 
     navigator.clipboard.writeText(msg);
     setCopiedWaId(lic.id);
     setTimeout(() => setCopiedWaId(null), 1800);
+  }
+
+  if (checkingAuth) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#08080B] text-xs font-mono text-[#00C2D1]">
+        VERIFYING MEDIBURGH ADMIN SESSION...
+      </div>
+    );
   }
 
   if (!unlocked) {
@@ -222,8 +306,11 @@ export default function AdminLicensesPage() {
             ClinTechBills Licensing
           </h1>
           <p className="mt-1 text-xs text-slate-400">
-            Enter your MediBurgh administrator passcode to issue and manage
-            practice licences.
+            Sign in with your <code className="text-[#00C2D1]">admin</code> account on{' '}
+            <Link href="/" className="text-[#00C2D1] underline">
+              the login page
+            </Link>{' '}
+            or enter your MediBurgh administrator passcode below.
           </p>
 
           <input
@@ -255,12 +342,36 @@ export default function AdminLicensesPage() {
     (l) => l.plan_tier === 'FREE_COMP'
   ).length;
   const paidCount = licenses.filter((l) =>
-    ['PRO_PAID', 'GROUP_PAID', 'BUREAU_PAID'].includes(l.plan_tier)
+    [
+      'PRO_PAID',
+      'GROUP_PAID',
+      'BUREAU_STARTER',
+      'BUREAU_SCALE',
+      'BUREAU_PAID',
+    ].includes(l.plan_tier)
   ).length;
 
   return (
     <div className="min-h-screen bg-[#08080B] text-slate-100">
       <div className="mx-auto max-w-6xl px-4 py-8">
+        {!isSupabaseAdmin && (
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+              <span>
+                You are not signed into Supabase with an <code className="font-mono text-white">admin</code> profile
+                {adminEmail ? ` (currently ${adminEmail})` : ''}. Database RLS will block listing or issuing keys until you sign in as admin.
+              </span>
+            </div>
+            <Link
+              href="/"
+              className="rounded-lg bg-amber-400 px-3 py-1.5 font-mono text-[11px] font-extrabold text-[#08080B]"
+            >
+              Sign In as Admin →
+            </Link>
+          </div>
+        )}
+
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-6">
           <div className="flex items-center gap-3.5">
@@ -321,7 +432,7 @@ export default function AdminLicensesPage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center gap-2 text-sm font-bold text-white">
               <Plus className="h-4 w-4 text-[#00C2D1]" />
-              Issue New Practice Licence
+              Issue New Practice / Bureau Licence
             </h2>
             <span className="text-xs text-slate-400">
               {PLAN_PRESETS[planTier].description}
@@ -331,11 +442,11 @@ export default function AdminLicensesPage() {
           <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
             <div>
               <label className="block text-xs font-medium text-slate-300">
-                Practice / Practitioner Name *
+                Practice / Bureau Name *
               </label>
               <input
                 type="text"
-                placeholder="e.g. Dr. J. van der Merwe Perfusion"
+                placeholder="e.g. ICAN Billing Bureau / Dr. van der Merwe"
                 value={practiceName}
                 onChange={(e) => setPracticeName(e.target.value)}
                 className="mt-1 w-full rounded-xl border border-slate-700 bg-[#08080B] px-3 py-2 text-sm text-white focus:border-[#00C2D1] focus:outline-none"
@@ -445,7 +556,7 @@ export default function AdminLicensesPage() {
               </label>
               <input
                 type="text"
-                placeholder="e.g. Waived — MediBurgh 5% bureau client"
+                placeholder="e.g. Waived — MediBurgh bureau client"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 className="mt-1 w-full rounded-xl border border-slate-700 bg-[#08080B] px-3 py-2 text-sm text-white focus:border-[#00C2D1] focus:outline-none"
@@ -480,6 +591,12 @@ export default function AdminLicensesPage() {
               Refresh
             </button>
           </div>
+
+          {rlsError && (
+            <div className="border-b border-rose-500/30 bg-rose-950/30 px-6 py-3 text-xs text-rose-200">
+              RLS / Query Error: {rlsError}
+            </div>
+          )}
 
           {loading ? (
             <div className="p-8 text-center text-xs text-slate-400">
